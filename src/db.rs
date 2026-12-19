@@ -57,6 +57,14 @@ fn map_note(row: &rusqlite::Row) -> rusqlite::Result<Note> {
     })
 }
 
+pub struct NoteContent {
+    pub title: String,
+    pub html: String,
+    pub text: String,
+    pub first_image: String,
+    pub file_ids: Vec<String>,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if !path.is_file() {
@@ -76,6 +84,155 @@ impl Db {
             conn,
             db_path: path,
         })
+    }
+
+    pub fn open_rw(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(anyhow!(
+                "database not found: {} (is the UpNote desktop app installed?)",
+                path.display()
+            ));
+        }
+        let path = path.to_path_buf();
+        let uri = format!("file:{}?mode=rw", path.to_string_lossy());
+        let conn = Connection::open(&uri)
+            .or_else(|_| Connection::open(&path))
+            .with_context(|| format!("cannot open database for writing {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Self { conn, db_path: path })
+    }
+
+    /// Exact (case-insensitive) title match among live notebooks.
+    pub fn notebook_by_title_exact(&self, title: &str) -> Result<Option<Notebook>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(title,''), parent, locked, updatedAt FROM notebooks \
+             WHERE deleted = 0 AND title = ?1 COLLATE NOCASE",
+        )?;
+        let mut rows = stmt.query_map(params![title], |r| {
+            Ok(Notebook {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                parent: r.get(2)?,
+                locked: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn insert_notebook(&mut self, title: &str, parent: Option<&str>) -> Result<Notebook> {
+        let now = crate::write::now_ms();
+        let id = crate::write::uuid_v7();
+        let parent = parent.unwrap_or("");
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO notebooks \
+             (id, title, highlighted, inactive, synced, deleted, locked, cover, notes, \
+              childNotebooks, parent, revision, sortBy, activatedAt, updatedAt, createdAt, \
+              syncedAt, space) \
+             VALUES (?1, ?2, 0, 0, 0, 0, 0, 'cover32', '[]', NULL, ?3, 1, NULL, ?4, ?4, ?4, NULL, NULL)",
+            params![id, title, parent, now],
+        )?;
+        tx.commit()?;
+        Ok(Notebook {
+            id,
+            title: title.to_string(),
+            parent: if parent.is_empty() {
+                None
+            } else {
+                Some(parent.to_string())
+            },
+            locked: false,
+        })
+    }
+
+    pub fn insert_note(
+        &mut self,
+        title: &str,
+        html: &str,
+        text: &str,
+        summary: &str,
+        notebook_id: &str,
+    ) -> Result<String> {
+        let now = crate::write::now_ms();
+        let id = crate::write::uuid_v7();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO notes \
+             (id, html, text, firstImage, filesCount, bookmarked, pinned, synced, trashed, \
+              deleted, highlighted, updatedAt, createdAt, syncedAt, revision, shared, \
+              shareId, isTemplate, rtl, space, title, summary, hasTodo, noteLinks, \
+              notebookLinks, tagLinks, fileIds) \
+             VALUES (?1, ?2, ?3, '', 0, 0, 0, 0, 0, 0, 0, ?4, ?4, NULL, 1, NULL, NULL, \
+                     NULL, NULL, NULL, ?5, ?6, 0, '[]', '[]', '[]', '[]')",
+            params![id, html, text, now, title, summary],
+        )?;
+        tx.execute(
+            "INSERT INTO organizers (id, noteId, notebookId, synced, deleted, createdAt, syncedAt) \
+             VALUES (?1, ?2, ?3, 0, 0, ?4, NULL)",
+            params![format!("{notebook_id}:{id}"), id, notebook_id, now],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn insert_file(&mut self, name: &str, ext: &str) -> Result<String> {
+        let now = crate::write::now_ms();
+        let base = crate::write::uuid_v7();
+        let id = format!("{base}__{}", ext.to_ascii_lowercase());
+        self.conn.execute(
+            "INSERT INTO files (id, updatedAt, createdAt, syncedAt, synced, deleted, \
+             revision, name, version, downloadURL, tag) \
+             VALUES (?1, ?2, ?2, NULL, 0, 0, 1, ?3, NULL, NULL, NULL)",
+            params![id, now, name],
+        )?;
+        Ok(id)
+    }
+
+    /// Replace a note's stored content after an append. `revision` is bumped
+    /// and the row is marked unsynced so the app picks the change up.
+    pub fn update_note_content(
+        &mut self,
+        id: &str,
+        html: &str,
+        text: &str,
+        file_ids: &[String],
+        files_count_delta: i64,
+        first_image: Option<&str>,
+    ) -> Result<()> {
+        let now = crate::write::now_ms();
+        let file_ids_json = serde_json::to_string(file_ids)?;
+        self.conn.execute(
+            "UPDATE notes SET html = ?2, text = ?3, fileIds = ?4, \
+             filesCount = COALESCE(filesCount, 0) + ?5, \
+             firstImage = CASE WHEN ?6 IS NOT NULL THEN ?6 ELSE firstImage END, \
+             updatedAt = ?7, synced = 0, syncedAt = NULL, \
+             revision = COALESCE(revision, 0) + 1 WHERE id = ?1",
+            params![id, html, text, file_ids_json, files_count_delta, first_image, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn note_content(&self, id: &str) -> Result<Option<NoteContent>> {
+        let row = self.conn.query_row(
+            "SELECT COALESCE(title,''), COALESCE(html,''), COALESCE(text,''), \
+             COALESCE(firstImage,''), COALESCE(fileIds,'[]') FROM notes \
+             WHERE id = ?1 AND deleted = 0",
+            params![id],
+            |r| {
+                Ok(NoteContent {
+                    title: r.get(0)?,
+                    html: r.get(1)?,
+                    text: r.get(2)?,
+                    first_image: r.get(3)?,
+                    file_ids: json_str_array(&r.get::<_, String>(4)?),
+                })
+            },
+        );
+        match row {
+            Ok(c) => Ok(Some(c)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get_note(&self, id: &str) -> Result<Option<Note>> {

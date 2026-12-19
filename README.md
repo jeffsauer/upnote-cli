@@ -10,7 +10,7 @@ Query your local [UpNote](https://getupnote.com) database from the terminal and 
 - **Rendering:** notes are rendered to your terminal. Lists, tables, and code blocks are all formatted; code blocks get syntax highlighting.
 - **Images:** supported terminals (kitty and compatible) get inline images via the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). See [Images](#images) for details.
 
-This utility never writes to your UpNote data. It is a read-only viewer.
+Reading is read-only; the `create` and `add` commands also write new notebooks, notes, and attachments into your UpNote data.
 
 ## Prerequisites
 
@@ -43,6 +43,9 @@ upnote-cli [OPTIONS] <COMMAND>
 | `tag <name>` | List notes in a tag (leading `#` optional). |
 | `list [MODE]` | List notes by category: `all` (default), `trash`, `pinned`, `bookmarked`, `templates`. |
 | `stats` | Database statistics (counts, cached image count, DB size). |
+| `create notebook <title> [in <parent>]` | Create a notebook (writes). Fails if a notebook with that name already exists. |
+| `create note <title> in <notebook>` | Create a note (writes). Reads Markdown body from stdin until EOF. |
+| `add <attachment> to <note>` | Append an attachment to a note (writes). `.md` files are appended as Markdown; other files are copied into the image cache and linked as attachments. |
 
 ### Global options
 
@@ -65,6 +68,11 @@ upnote-cli tag "#mechanics"
 upnote-cli list pinned
 upnote-cli --theme pink --width 100 note "My Note"
 upnote-cli --plain stats # for piping / non-tty use
+
+# writing (restart UpNote afterwards if the changes don't appear in the GUI)
+upnote-cli create notebook "Corvette Builds 2" in "Corvette Builds"
+cat body.md | upnote-cli create note "Winter tire change" in "Corvette Builds"
+upnote-cli add receipt.pdf to "Winter tire change"
 ```
 
 ## Images
@@ -80,7 +88,7 @@ In terminals that don't support the kitty protocol, or with `--plain` / `--no-im
 ## Notes
 
 - This is a personal productivity tool that operates on your local, already-downloaded data. It sends nothing anywhere and makes no network requests.
-- The database is opened read-only; nothing in your UpNote data is modified.
+- Read commands open the database read-only. `create` and `add` open it read-write, insert rows marked `synced = 0` (UUIDv7 ids, like the current app), and let UpNote pick the changes up and sync them. An already-running UpNote does not notice new rows — if a created notebook or note doesn't appear in the GUI, restart the app and it will sync them on startup.
 - Although extensive testing has been done, use at your own risk. The author of this program is not liable in any way for any damage done to your data.
 
 ## License

@@ -3,8 +3,9 @@ mod db;
 mod images;
 mod model;
 mod render;
+mod write;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -93,6 +94,24 @@ enum Command {
     },
     /// Database statistics
     Stats,
+    /// Create a notebook or a note (writes to the database)
+    Create {
+        /// `notebook` or `note`
+        kind: CreateKind,
+        /// Title, optionally followed by `in <parent notebook>` / `in <notebook>`
+        args: Vec<String>,
+    },
+    /// Append an attachment to a note (writes to the database)
+    Add {
+        /// `<attachment> to <note>`
+        args: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CreateKind {
+    Notebook,
+    Note,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -458,6 +477,187 @@ fn run_stats(db: &Db, env: &Env) -> Result<()> {
     Ok(())
 }
 
+/// Split `... <keyword> ...` into (before, after); keyword match is
+/// case-insensitive on whole words. Returns None if the keyword is absent.
+fn split_on(args: &[String], keyword: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let pos = args.iter().position(|a| a.eq_ignore_ascii_case(keyword))?;
+    Some((args[..pos].to_vec(), args[pos + 1..].to_vec()))
+}
+
+fn join_words(words: &[String]) -> String {
+    words.join(" ").trim().to_string()
+}
+
+fn run_create_notebook(db: &mut Db, args: &[String]) -> Result<()> {
+    let (title_words, parent_words) = match split_on(args, "in") {
+        Some((t, p)) => (t, Some(p)),
+        None => (args.to_vec(), None),
+    };
+    let title = join_words(&title_words);
+    if title.is_empty() {
+        anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
+    }
+    if db.notebook_by_title_exact(&title)?.is_some() {
+        anyhow::bail!("notebook \"{title}\" already exists");
+    }
+    let parent = match parent_words {
+        Some(words) => {
+            let name = join_words(&words);
+            if name.is_empty() {
+                anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
+            }
+            Some(db.find_notebook(&name)?.id)
+        }
+        None => None,
+    };
+    let nb = db.insert_notebook(&title, parent.as_deref())?;
+    println!(
+        "created notebook \"{}\" ({}){}",
+        nb.title,
+        nb.id,
+        parent
+            .as_deref()
+            .map(|p| format!(" in {p}"))
+            .unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn run_create_note(db: &mut Db, args: &[String]) -> Result<()> {
+    let (title_words, nb_words) = match split_on(args, "in") {
+        Some((t, n)) => (t, n),
+        None => anyhow::bail!("usage: upnote-cli create note <title> in <notebook>"),
+    };
+    let title = join_words(&title_words);
+    let notebook_name = join_words(&nb_words);
+    if title.is_empty() || notebook_name.is_empty() {
+        anyhow::bail!("usage: upnote-cli create note <title> in <notebook>");
+    }
+    // Resolve the notebook before prompting so a bad name consumes no stdin.
+    let nb = db.find_notebook(&notebook_name).map_err(|_| {
+        anyhow::anyhow!("no notebook found matching \"{notebook_name}\"")
+    })?;
+    eprintln!(
+        "Enter markdown for note \"{title}\" in \"{}\". End with EOF (Ctrl-D).",
+        nb.title
+    );
+    let mut body = String::new();
+    std::io::stdin()
+        .read_to_string(&mut body)
+        .context("reading note body from stdin")?;
+    let (body_html, body_text) = write::markdown_to_html(&body);
+    let html = if body_html.is_empty() {
+        format!("<h2>{}</h2><div><br></div>", write::escape_html(&title))
+    } else {
+        format!("<h2>{}</h2>{body_html}", write::escape_html(&title))
+    };
+    let summary = body_text.first().cloned().unwrap_or_default();
+    let mut text_lines = vec![title.clone()];
+    text_lines.extend(body_text);
+    let text = text_lines.join("\n");
+    let id = db.insert_note(&title, &html, &text, &summary, &nb.id)?;
+    println!(
+        "created note \"{title}\" ({id}) in \"{}\"",
+        nb.title
+    );
+    Ok(())
+}
+
+fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
+    let (att_words, note_words) = match split_on(args, "to") {
+        Some((a, n)) => (a, n),
+        None => anyhow::bail!("usage: upnote-cli add <attachment> to <note>"),
+    };
+    let attachment = join_words(&att_words);
+    let note_name = join_words(&note_words);
+    if attachment.is_empty() || note_name.is_empty() {
+        anyhow::bail!("usage: upnote-cli add <attachment> to <note>");
+    }
+    let note = db.find_note(&note_name).map_err(|_| {
+        anyhow::anyhow!("no note found matching \"{note_name}\"")
+    })?;
+    let path = std::path::PathBuf::from(&attachment);
+    if !path.is_file() {
+        anyhow::bail!("attachment not found: {attachment}");
+    }
+    let content = db
+        .note_content(&note.id)?
+        .ok_or_else(|| anyhow::anyhow!("no note found matching \"{note_name}\""))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| attachment.clone());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let is_md = ext.eq_ignore_ascii_case("md");
+    if is_md {
+        let md = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading attachment {}", path.display()))?;
+        let (body_html, body_text) = write::markdown_to_html(&md);
+        let mut html = content.html.clone();
+        if html.is_empty() {
+            html = format!("<h2>{}</h2>", write::escape_html(&content.title));
+        }
+        html.push_str(&body_html);
+        let mut text = content.text.clone();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&body_text.join("\n"));
+        db.update_note_content(&note.id, &html, &text, &content.file_ids, 0, None)?;
+        println!(
+            "appended {} ({} lines of markdown) to note \"{}\" ({})",
+            file_name,
+            body_text.len(),
+            content.title,
+            note.id
+        );
+        return Ok(());
+    }
+    let size = path.metadata()?.len();
+    let file_id = db.insert_file(&file_name, &ext)?;
+    let base = file_id.split("__").next().unwrap_or(&file_id).to_string();
+    std::fs::create_dir_all(&env.images_dir)?;
+    let dest = env.images_dir.join(format!("{base}.{ext}"));
+    std::fs::copy(&path, &dest)
+        .with_context(|| format!("copying attachment to {}", dest.display()))?;
+    let mut file_ids = content.file_ids.clone();
+    file_ids.push(file_id.clone());
+    let mut html = content.html.clone();
+    if html.is_empty() {
+        html = format!("<h2>{}</h2>", write::escape_html(&content.title));
+    }
+    html.push_str(&write::attachment_html(&file_id, &file_name, size, &ext));
+    let mut text = content.text.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&write::attachment_text_line(&file_name, size, &ext));
+    let is_image = write::is_image_ext_pub(&ext);
+    let first_image = if is_image && content.first_image.is_empty() {
+        Some(format!(
+            "http://localhost:9425/images/{base}.{ext}"
+        ))
+    } else {
+        None
+    };
+    db.update_note_content(
+        &note.id,
+        &html,
+        &text,
+        &file_ids,
+        if is_image { 1 } else { 0 },
+        first_image.as_deref(),
+    )?;
+    println!(
+        "added attachment {} ({}) to note \"{}\" ({})",
+        file_name, file_id, content.title, note.id
+    );
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(e) = real_main(&cli) {
@@ -468,18 +668,44 @@ fn main() {
 
 fn real_main(cli: &Cli) -> Result<()> {
     let env = build_env(cli)?;
-    let db = Db::open(&env.db_path)
-        .with_context(|| format!("cannot open UpNote database at {}", env.db_path.display()))?;
     match &cli.command {
-        Command::Search { query } => run_search(&db, query, &env, cli.limit),
-        Command::Note { target } => run_note(&db, target, &env),
-        Command::Notebooks => run_notebooks(&db, &env),
-        Command::Notebook { target, recursive } => {
-            run_notebook(&db, target, *recursive, &env, cli.limit)
+        Command::Create { kind, args } => {
+            let mut db = Db::open_rw(&env.db_path).with_context(|| {
+                format!(
+                    "cannot open UpNote database for writing at {}",
+                    env.db_path.display()
+                )
+            })?;
+            match kind {
+                CreateKind::Notebook => run_create_notebook(&mut db, args),
+                CreateKind::Note => run_create_note(&mut db, args),
+            }
         }
-        Command::Tags => run_tags(&db, &env),
-        Command::Tag { target } => run_tag(&db, target, &env, cli.limit),
-        Command::List { mode } => run_list(&db, ListMode::from(*mode), &env, cli.limit),
-        Command::Stats => run_stats(&db, &env),
+        Command::Add { args } => {
+            let mut db = Db::open_rw(&env.db_path).with_context(|| {
+                format!(
+                    "cannot open UpNote database for writing at {}",
+                    env.db_path.display()
+                )
+            })?;
+            run_add(&mut db, args, &env)
+        }
+        _ => {
+            let db = Db::open(&env.db_path)
+                .with_context(|| format!("cannot open UpNote database at {}", env.db_path.display()))?;
+            match &cli.command {
+                Command::Search { query } => run_search(&db, query, &env, cli.limit),
+                Command::Note { target } => run_note(&db, target, &env),
+                Command::Notebooks => run_notebooks(&db, &env),
+                Command::Notebook { target, recursive } => {
+                    run_notebook(&db, target, *recursive, &env, cli.limit)
+                }
+                Command::Tags => run_tags(&db, &env),
+                Command::Tag { target } => run_tag(&db, target, &env, cli.limit),
+                Command::List { mode } => run_list(&db, ListMode::from(*mode), &env, cli.limit),
+                Command::Stats => run_stats(&db, &env),
+                _ => unreachable!(),
+            }
+        }
     }
 }
