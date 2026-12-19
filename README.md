@@ -75,6 +75,34 @@ cat body.md | upnote-cli create note "Winter tire change" in "Corvette Builds"
 upnote-cli add receipt.pdf to "Winter tire change"
 ```
 
+## MCP server
+
+`upnote-cli` can also run as a [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server over HTTP, so MCP clients (coding agents, chat apps, etc.) can read and write your UpNote data:
+
+```sh
+upnote-cli --mcp-server            # listens on http://127.0.0.1:8100/mcp
+upnote-cli --mcp-server=9000       # custom port
+```
+
+The server stays in the foreground, keeps printing status lines to the terminal (every request and tool call), and serves JSON-RPC 2.0 over HTTP POST (streamable-HTTP transport with plain `application/json` responses; no SSE stream, no sessions).
+
+It exposes one tool per CLI capability:
+
+| Tool | Purpose |
+|---|---|
+| `search_notes` | Search by title/summary/text/content |
+| `get_note` | Full note by id or partial title |
+| `list_notebooks` | Notebook tree with counts |
+| `list_notes` | Notes in a notebook (`recursive` optional) |
+| `list_tags` / `tag_notes` | Tags and their notes |
+| `list_all` | Notes by category (all/trash/pinned/bookmarked/templates) |
+| `stats` | Database statistics |
+| `create_notebook` | Create a notebook (`parent` optional) |
+| `create_note` | Create a note with a markdown body in a notebook |
+| `add_attachment` | Append a file to a note (`.md` as markdown, others as attachment) |
+
+Reads and writes hit the same local database as the CLI. As with the CLI's write commands, an already-running UpNote app only picks the changes up after it restarts.
+
 ## Images
 
 When run in a compatible terminal, cached images are embedded inline.

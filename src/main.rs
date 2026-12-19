@@ -1,6 +1,7 @@
 mod convert;
 mod db;
 mod images;
+mod mcp;
 mod model;
 mod render;
 mod write;
@@ -22,7 +23,17 @@ use render::{RenderCfg, Theme};
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+
+    #[arg(
+        long,
+        value_name = "PORT",
+        num_args = 0..=1,
+        default_missing_value = "8100",
+        require_equals = true,
+        help = "Run an HTTP MCP server on the given port (default 8100) instead of a command"
+    )]
+    mcp_server: Option<u16>,
 
     #[arg(
         long,
@@ -176,10 +187,10 @@ fn salt_seed() -> u64 {
         .unwrap_or(0x9e3779b97f4a7c15)
 }
 
-struct Env {
-    db_path: PathBuf,
-    images_dir: PathBuf,
-    cfg: RenderCfg,
+pub(crate) struct Env {
+    pub(crate) db_path: PathBuf,
+    pub(crate) images_dir: PathBuf,
+    pub(crate) cfg: RenderCfg,
 }
 
 fn build_env(cli: &Cli) -> Result<Env> {
@@ -253,12 +264,17 @@ fn render_full_note(db: &Db, note: &model::Note, env: &Env) -> String {
     out
 }
 
-fn run_search(db: &Db, query: &[String], env: &Env, limit: usize) -> Result<()> {
+pub(crate) fn run_search(
+    db: &Db,
+    query: &[String],
+    env: &Env,
+    limit: usize,
+    interactive: bool,
+) -> Result<String> {
     let q = query.join(" ");
     let (mut notes, total) = db.search(&q, limit)?;
     if total == 0 {
-        println!("no notes match \"{}\"", q);
-        return Ok(());
+        return Ok(format!("no notes match \"{q}\""));
     }
     notes.sort_by(|a, b| {
         a.title
@@ -268,25 +284,25 @@ fn run_search(db: &Db, query: &[String], env: &Env, limit: usize) -> Result<()> 
             .then_with(|| a.id.cmp(&b.id))
     });
     if notes.len() == 1 {
-        println!("{}", render_full_note(db, &notes[0], env));
-        return Ok(());
+        return Ok(render_full_note(db, &notes[0], env));
     }
     let cat = db.catalog().unwrap_or_default();
-    let label = format!("notes matching \"{}\"", q);
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    println!(
-        "{}",
-        render::count_line(notes.len(), total, &label, &env.cfg)
-    );
+    let label = format!("notes matching \"{q}\"");
+    let interactive = interactive
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let mut out = format!("{}\n", render::count_line(notes.len(), total, &label, &env.cfg));
     if interactive {
-        println!("{}", render::list_notes_numbered(&notes, &cat, &env.cfg));
+        out.push_str(&render::list_notes_numbered(&notes, &cat, &env.cfg));
+        out.push('\n');
         if let Some(idx) = prompt_index(notes.len(), env) {
-            println!("{}", render_full_note(db, &notes[idx], env));
+            out.push('\n');
+            out.push_str(&render_full_note(db, &notes[idx], env));
         }
     } else {
-        println!("{}", render::list_notes(&notes, &cat, &env.cfg));
+        out.push_str(&render::list_notes(&notes, &cat, &env.cfg));
     }
-    Ok(())
+    Ok(out)
 }
 
 fn prompt_index(count: usize, env: &Env) -> Option<usize> {
@@ -316,13 +332,12 @@ fn prompt_index(count: usize, env: &Env) -> Option<usize> {
     }
 }
 
-fn run_note(db: &Db, target: &str, env: &Env) -> Result<()> {
+pub(crate) fn run_note(db: &Db, target: &str, env: &Env) -> Result<String> {
     let note = db.find_note(target)?;
-    println!("{}", render_full_note(db, &note, env));
-    Ok(())
+    Ok(render_full_note(db, &note, env))
 }
 
-fn run_notebooks(db: &Db, env: &Env) -> Result<()> {
+pub(crate) fn run_notebooks(db: &Db, env: &Env) -> Result<String> {
     let notebooks = db.notebooks()?;
     let mut counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     if let Ok(orgs) = db.notebook_map() {
@@ -341,11 +356,16 @@ fn run_notebooks(db: &Db, env: &Env) -> Result<()> {
             .sum();
         counts2.insert(nb.id.clone(), total);
     }
-    println!("{}", render::notebook_tree(&notebooks, &counts2, &env.cfg));
-    Ok(())
+    Ok(render::notebook_tree(&notebooks, &counts2, &env.cfg))
 }
 
-fn run_notebook(db: &Db, target: &str, recursive: bool, env: &Env, limit: usize) -> Result<()> {
+pub(crate) fn run_notebook(
+    db: &Db,
+    target: &str,
+    recursive: bool,
+    env: &Env,
+    limit: usize,
+) -> Result<String> {
     let nb = db.find_notebook(target)?;
     let ids = if recursive {
         db.notebook_descendants(&nb.id)?
@@ -354,26 +374,19 @@ fn run_notebook(db: &Db, target: &str, recursive: bool, env: &Env, limit: usize)
     };
     let (notes, total) = db.notes_in_notebooks(&ids, limit)?;
     if notes.is_empty() {
-        println!("notebook \"{}\" has no notes", nb.title);
-        return Ok(());
+        return Ok(format!("notebook \"{}\" has no notes", nb.title));
     }
     let label = if recursive {
         format!("notes in \"{}\" (incl. sub-notebooks)", nb.title)
     } else {
         format!("notes in \"{}\"", nb.title)
     };
-    println!(
-        "{}",
-        render::count_line(notes.len(), total, &label, &env.cfg)
-    );
-    println!(
-        "{}",
-        render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg)
-    );
-    Ok(())
+    let mut out = format!("{}\n", render::count_line(notes.len(), total, &label, &env.cfg));
+    out.push_str(&render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg));
+    Ok(out)
 }
 
-fn run_tags(db: &Db, env: &Env) -> Result<()> {
+pub(crate) fn run_tags(db: &Db, env: &Env) -> Result<String> {
     let tags = db.tags()?;
     let counts = db.tag_link_counts()?;
     let mut pairs: Vec<(model::Tag, i64)> = tags
@@ -385,11 +398,10 @@ fn run_tags(db: &Db, env: &Env) -> Result<()> {
         })
         .collect();
     pairs.sort_by(|a, b| a.1.cmp(&b.1).reverse().then(a.0.title.cmp(&b.0.title)));
-    println!("{}", render::tags_list(&pairs, &env.cfg));
-    Ok(())
+    Ok(render::tags_list(&pairs, &env.cfg))
 }
 
-fn run_tag(db: &Db, target: &str, env: &Env, limit: usize) -> Result<()> {
+pub(crate) fn run_tag(db: &Db, target: &str, env: &Env, limit: usize) -> Result<String> {
     let tags = db.tags()?;
     let want = target.trim_start_matches('#').to_lowercase();
     let tag = tags
@@ -428,11 +440,10 @@ fn run_tag(db: &Db, target: &str, env: &Env, limit: usize) -> Result<()> {
     let link = tag.title.trim_start_matches('#').to_lowercase();
     let (notes, total) = db.notes_in_tag(&link, limit)?;
     if notes.is_empty() {
-        println!("tag {} has no notes", tag.title);
-        return Ok(());
+        return Ok(format!("tag {} has no notes", tag.title));
     }
-    println!(
-        "{}",
+    let mut out = format!(
+        "{}\n",
         render::count_line(
             notes.len(),
             total,
@@ -440,18 +451,14 @@ fn run_tag(db: &Db, target: &str, env: &Env, limit: usize) -> Result<()> {
             &env.cfg
         )
     );
-    println!(
-        "{}",
-        render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg)
-    );
-    Ok(())
+    out.push_str(&render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg));
+    Ok(out)
 }
 
-fn run_list(db: &Db, mode: ListMode, env: &Env, limit: usize) -> Result<()> {
+pub(crate) fn run_list(db: &Db, mode: ListMode, env: &Env, limit: usize) -> Result<String> {
     let (notes, total) = db.list(mode, limit)?;
     if notes.is_empty() {
-        println!("no notes in this list");
-        return Ok(());
+        return Ok("no notes in this list".to_string());
     }
     let label = match mode {
         ListMode::All => "notes",
@@ -460,21 +467,14 @@ fn run_list(db: &Db, mode: ListMode, env: &Env, limit: usize) -> Result<()> {
         ListMode::Bookmarked => "bookmarked notes",
         ListMode::Templates => "templates",
     };
-    println!(
-        "{}",
-        render::count_line(notes.len(), total, label, &env.cfg)
-    );
-    println!(
-        "{}",
-        render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg)
-    );
-    Ok(())
+    let mut out = format!("{}\n", render::count_line(notes.len(), total, label, &env.cfg));
+    out.push_str(&render::list_notes(&notes, &db.catalog().unwrap_or_default(), &env.cfg));
+    Ok(out)
 }
 
-fn run_stats(db: &Db, env: &Env) -> Result<()> {
+pub(crate) fn run_stats(db: &Db, env: &Env) -> Result<String> {
     let stats = db.stats(&env.images_dir)?;
-    println!("{}", render::stats_view(&stats, &env.cfg));
-    Ok(())
+    Ok(render::stats_view(&stats, &env.cfg))
 }
 
 /// Split `... <keyword> ...` into (before, after); keyword match is
@@ -488,42 +488,73 @@ fn join_words(words: &[String]) -> String {
     words.join(" ").trim().to_string()
 }
 
-fn run_create_notebook(db: &mut Db, args: &[String]) -> Result<()> {
+/// Core notebook creation, shared by the CLI and the MCP server.
+pub(crate) fn create_notebook(db: &mut Db, title: &str, parent: Option<&str>) -> Result<String> {
+    if title.is_empty() {
+        anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
+    }
+    if db.notebook_by_title_exact(title)?.is_some() {
+        anyhow::bail!("notebook \"{title}\" already exists");
+    }
+    let parent_id = match parent {
+        Some(name) => {
+            if name.is_empty() {
+                anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
+            }
+            Some(db.find_notebook(name)?.id)
+        }
+        None => None,
+    };
+    let nb = db.insert_notebook(title, parent_id.as_deref())?;
+    Ok(format!(
+        "created notebook \"{}\" ({}){}",
+        nb.title,
+        nb.id,
+        parent_id
+            .as_deref()
+            .map(|p| format!(" in {p}"))
+            .unwrap_or_default()
+    ))
+}
+
+fn run_create_notebook(db: &mut Db, args: &[String]) -> Result<String> {
     let (title_words, parent_words) = match split_on(args, "in") {
         Some((t, p)) => (t, Some(p)),
         None => (args.to_vec(), None),
     };
     let title = join_words(&title_words);
-    if title.is_empty() {
-        anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
-    }
-    if db.notebook_by_title_exact(&title)?.is_some() {
-        anyhow::bail!("notebook \"{title}\" already exists");
-    }
-    let parent = match parent_words {
-        Some(words) => {
-            let name = join_words(&words);
-            if name.is_empty() {
-                anyhow::bail!("usage: upnote-cli create notebook <title> [in <parent>]");
-            }
-            Some(db.find_notebook(&name)?.id)
-        }
-        None => None,
-    };
-    let nb = db.insert_notebook(&title, parent.as_deref())?;
-    println!(
-        "created notebook \"{}\" ({}){}",
-        nb.title,
-        nb.id,
-        parent
-            .as_deref()
-            .map(|p| format!(" in {p}"))
-            .unwrap_or_default()
-    );
-    Ok(())
+    let parent = parent_words.map(|w| join_words(&w));
+    create_notebook(db, &title, parent.as_deref())
 }
 
-fn run_create_note(db: &mut Db, args: &[String]) -> Result<()> {
+/// Core note creation, shared by the CLI and the MCP server. The CLI reads
+/// the markdown body from stdin; the MCP server passes it as an argument.
+pub(crate) fn create_note(db: &mut Db, title: &str, notebook_name: &str, body: &str) -> Result<String> {
+    if title.is_empty() || notebook_name.is_empty() {
+        anyhow::bail!("usage: upnote-cli create note <title> in <notebook>");
+    }
+    // Resolve the notebook before doing anything else so a bad name changes nothing.
+    let nb = db
+        .find_notebook(notebook_name)
+        .map_err(|_| anyhow::anyhow!("no notebook found matching \"{notebook_name}\""))?;
+    let (body_html, body_text) = write::markdown_to_html(body);
+    let html = if body_html.is_empty() {
+        format!("<h2>{}</h2><div><br></div>", write::escape_html(title))
+    } else {
+        format!("<h2>{}</h2>{body_html}", write::escape_html(title))
+    };
+    let summary = body_text.first().cloned().unwrap_or_default();
+    let mut text_lines = vec![title.to_string()];
+    text_lines.extend(body_text);
+    let text = text_lines.join("\n");
+    let id = db.insert_note(title, &html, &text, &summary, &nb.id)?;
+    Ok(format!(
+        "created note \"{title}\" ({id}) in \"{}\"",
+        nb.title
+    ))
+}
+
+fn run_create_note(db: &mut Db, args: &[String]) -> Result<String> {
     let (title_words, nb_words) = match split_on(args, "in") {
         Some((t, n)) => (t, n),
         None => anyhow::bail!("usage: upnote-cli create note <title> in <notebook>"),
@@ -534,9 +565,9 @@ fn run_create_note(db: &mut Db, args: &[String]) -> Result<()> {
         anyhow::bail!("usage: upnote-cli create note <title> in <notebook>");
     }
     // Resolve the notebook before prompting so a bad name consumes no stdin.
-    let nb = db.find_notebook(&notebook_name).map_err(|_| {
-        anyhow::anyhow!("no notebook found matching \"{notebook_name}\"")
-    })?;
+    let nb = db
+        .find_notebook(&notebook_name)
+        .map_err(|_| anyhow::anyhow!("no notebook found matching \"{notebook_name}\""))?;
     eprintln!(
         "Enter markdown for note \"{title}\" in \"{}\". End with EOF (Ctrl-D).",
         nb.title
@@ -545,38 +576,20 @@ fn run_create_note(db: &mut Db, args: &[String]) -> Result<()> {
     std::io::stdin()
         .read_to_string(&mut body)
         .context("reading note body from stdin")?;
-    let (body_html, body_text) = write::markdown_to_html(&body);
-    let html = if body_html.is_empty() {
-        format!("<h2>{}</h2><div><br></div>", write::escape_html(&title))
-    } else {
-        format!("<h2>{}</h2>{body_html}", write::escape_html(&title))
-    };
-    let summary = body_text.first().cloned().unwrap_or_default();
-    let mut text_lines = vec![title.clone()];
-    text_lines.extend(body_text);
-    let text = text_lines.join("\n");
-    let id = db.insert_note(&title, &html, &text, &summary, &nb.id)?;
-    println!(
-        "created note \"{title}\" ({id}) in \"{}\"",
-        nb.title
-    );
-    Ok(())
+    create_note(db, &title, &notebook_name, &body)
 }
 
-fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
-    let (att_words, note_words) = match split_on(args, "to") {
-        Some((a, n)) => (a, n),
-        None => anyhow::bail!("usage: upnote-cli add <attachment> to <note>"),
-    };
-    let attachment = join_words(&att_words);
-    let note_name = join_words(&note_words);
-    if attachment.is_empty() || note_name.is_empty() {
-        anyhow::bail!("usage: upnote-cli add <attachment> to <note>");
-    }
-    let note = db.find_note(&note_name).map_err(|_| {
-        anyhow::anyhow!("no note found matching \"{note_name}\"")
-    })?;
-    let path = std::path::PathBuf::from(&attachment);
+/// Core attachment append, shared by the CLI and the MCP server.
+pub(crate) fn add_attachment(
+    db: &mut Db,
+    attachment: &str,
+    note_name: &str,
+    env: &Env,
+) -> Result<String> {
+    let note = db
+        .find_note(note_name)
+        .map_err(|_| anyhow::anyhow!("no note found matching \"{note_name}\""))?;
+    let path = std::path::PathBuf::from(attachment);
     if !path.is_file() {
         anyhow::bail!("attachment not found: {attachment}");
     }
@@ -586,7 +599,7 @@ fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| attachment.clone());
+        .unwrap_or_else(|| attachment.to_string());
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_string())
@@ -607,14 +620,13 @@ fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
         }
         text.push_str(&body_text.join("\n"));
         db.update_note_content(&note.id, &html, &text, &content.file_ids, 0, None)?;
-        println!(
+        return Ok(format!(
             "appended {} ({} lines of markdown) to note \"{}\" ({})",
             file_name,
             body_text.len(),
             content.title,
             note.id
-        );
-        return Ok(());
+        ));
     }
     let size = path.metadata()?.len();
     let file_id = db.insert_file(&file_name, &ext)?;
@@ -637,9 +649,7 @@ fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
     text.push_str(&write::attachment_text_line(&file_name, size, &ext));
     let is_image = write::is_image_ext_pub(&ext);
     let first_image = if is_image && content.first_image.is_empty() {
-        Some(format!(
-            "http://localhost:9425/images/{base}.{ext}"
-        ))
+        Some(format!("http://localhost:9425/images/{base}.{ext}"))
     } else {
         None
     };
@@ -651,11 +661,23 @@ fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<()> {
         if is_image { 1 } else { 0 },
         first_image.as_deref(),
     )?;
-    println!(
+    Ok(format!(
         "added attachment {} ({}) to note \"{}\" ({})",
         file_name, file_id, content.title, note.id
-    );
-    Ok(())
+    ))
+}
+
+fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<String> {
+    let (att_words, note_words) = match split_on(args, "to") {
+        Some((a, n)) => (a, n),
+        None => anyhow::bail!("usage: upnote-cli add <attachment> to <note>"),
+    };
+    let attachment = join_words(&att_words);
+    let note_name = join_words(&note_words);
+    if attachment.is_empty() || note_name.is_empty() {
+        anyhow::bail!("usage: upnote-cli add <attachment> to <note>");
+    }
+    add_attachment(db, &attachment, &note_name, env)
 }
 
 fn main() {
@@ -668,7 +690,16 @@ fn main() {
 
 fn real_main(cli: &Cli) -> Result<()> {
     let env = build_env(cli)?;
-    match &cli.command {
+    if let Some(port) = cli.mcp_server {
+        if cli.command.is_some() {
+            anyhow::bail!("--mcp-server starts the server; it cannot be combined with a command");
+        }
+        return mcp::run_server(port, &env.db_path);
+    }
+    let command = cli.command.as_ref().context(
+        "no command given (see --help, or pass --mcp-server to run the HTTP MCP server)",
+    )?;
+    match command {
         Command::Create { kind, args } => {
             let mut db = Db::open_rw(&env.db_path).with_context(|| {
                 format!(
@@ -676,10 +707,12 @@ fn real_main(cli: &Cli) -> Result<()> {
                     env.db_path.display()
                 )
             })?;
-            match kind {
+            let out = match kind {
                 CreateKind::Notebook => run_create_notebook(&mut db, args),
                 CreateKind::Note => run_create_note(&mut db, args),
-            }
+            }?;
+            println!("{out}");
+            Ok(())
         }
         Command::Add { args } => {
             let mut db = Db::open_rw(&env.db_path).with_context(|| {
@@ -688,24 +721,28 @@ fn real_main(cli: &Cli) -> Result<()> {
                     env.db_path.display()
                 )
             })?;
-            run_add(&mut db, args, &env)
+            let out = run_add(&mut db, args, &env)?;
+            println!("{out}");
+            Ok(())
         }
         _ => {
             let db = Db::open(&env.db_path)
                 .with_context(|| format!("cannot open UpNote database at {}", env.db_path.display()))?;
-            match &cli.command {
-                Command::Search { query } => run_search(&db, query, &env, cli.limit),
-                Command::Note { target } => run_note(&db, target, &env),
-                Command::Notebooks => run_notebooks(&db, &env),
+            let out = match command {
+                Command::Search { query } => run_search(&db, query, &env, cli.limit, true)?,
+                Command::Note { target } => run_note(&db, target, &env)?,
+                Command::Notebooks => run_notebooks(&db, &env)?,
                 Command::Notebook { target, recursive } => {
-                    run_notebook(&db, target, *recursive, &env, cli.limit)
+                    run_notebook(&db, target, *recursive, &env, cli.limit)?
                 }
-                Command::Tags => run_tags(&db, &env),
-                Command::Tag { target } => run_tag(&db, target, &env, cli.limit),
-                Command::List { mode } => run_list(&db, ListMode::from(*mode), &env, cli.limit),
-                Command::Stats => run_stats(&db, &env),
+                Command::Tags => run_tags(&db, &env)?,
+                Command::Tag { target } => run_tag(&db, target, &env, cli.limit)?,
+                Command::List { mode } => run_list(&db, ListMode::from(*mode), &env, cli.limit)?,
+                Command::Stats => run_stats(&db, &env)?,
                 _ => unreachable!(),
-            }
+            };
+            println!("{out}");
+            Ok(())
         }
     }
 }
