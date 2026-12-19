@@ -117,10 +117,23 @@ enum Command {
         /// `<attachment> to <note>`
         args: Vec<String>,
     },
+    /// Rename a notebook or a note (writes to the database)
+    Rename {
+        /// `notebook` or `note`
+        kind: RenameKind,
+        /// `<current name or id> to <new title>`
+        args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CreateKind {
+    Notebook,
+    Note,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RenameKind {
     Notebook,
     Note,
 }
@@ -579,6 +592,79 @@ fn run_create_note(db: &mut Db, args: &[String]) -> Result<String> {
     create_note(db, &title, &notebook_name, &body)
 }
 
+/// Core notebook rename, shared by the CLI and the MCP server. `target` is a
+/// notebook name or id; `new_title` must not collide with another live
+/// notebook.
+pub(crate) fn rename_notebook(db: &mut Db, target: &str, new_title: &str) -> Result<String> {
+    if target.is_empty() || new_title.is_empty() {
+        anyhow::bail!("usage: upnote-cli rename notebook <current name or id> to <new title>");
+    }
+    let nb = db.find_notebook(target)?;
+    if new_title == nb.title {
+        return Ok(format!("notebook \"{}\" already has that name", nb.title));
+    }
+    if let Some(existing) = db.notebook_by_title_exact(new_title)? {
+        if existing.id != nb.id {
+            anyhow::bail!("notebook \"{new_title}\" already exists");
+        }
+    }
+    db.rename_notebook(&nb.id, new_title)?;
+    Ok(format!(
+        "renamed notebook \"{}\" to \"{}\" ({})",
+        nb.title, new_title, nb.id
+    ))
+}
+
+fn run_rename_notebook(db: &mut Db, args: &[String]) -> Result<String> {
+    let (target_words, new_words) = split_on(args, "to").ok_or_else(|| {
+        anyhow::anyhow!("usage: upnote-cli rename notebook <current name or id> to <new title>")
+    })?;
+    rename_notebook(db, &join_words(&target_words), &join_words(&new_words))
+}
+
+/// Core note rename, shared by the CLI and the MCP server. `target` is a note
+/// id or (partial) title. The stored title, the leading `<h2>` heading and the
+/// first text line are kept in sync when they match the old title, so the app
+/// sees the rename the same way it would have made it.
+pub(crate) fn rename_note(db: &mut Db, target: &str, new_title: &str) -> Result<String> {
+    if target.is_empty() || new_title.is_empty() {
+        anyhow::bail!("usage: upnote-cli rename note <current name or id> to <new title>");
+    }
+    let note = db.find_note(target)?;
+    if new_title == note.title {
+        return Ok(format!("note \"{}\" already has that name", note.title));
+    }
+    let content = db
+        .note_content(&note.id)?
+        .ok_or_else(|| anyhow::anyhow!("no note found matching \"{target}\""))?;
+    let mut html = content.html.clone();
+    let old_heading = format!("<h2>{}</h2>", write::escape_html(&note.title));
+    if let Some(rest) = html.strip_prefix(&old_heading) {
+        html = format!("<h2>{}</h2>{rest}", write::escape_html(new_title));
+    }
+    let mut text = content.text.clone();
+    let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    if first == note.title {
+        text = if rest.is_empty() {
+            new_title.to_string()
+        } else {
+            format!("{new_title}\n{rest}")
+        };
+    }
+    db.rename_note(&note.id, new_title, &html, &text)?;
+    Ok(format!(
+        "renamed note \"{}\" to \"{new_title}\" ({})",
+        note.title, note.id
+    ))
+}
+
+fn run_rename_note(db: &mut Db, args: &[String]) -> Result<String> {
+    let (target_words, new_words) = split_on(args, "to").ok_or_else(|| {
+        anyhow::anyhow!("usage: upnote-cli rename note <current name or id> to <new title>")
+    })?;
+    rename_note(db, &join_words(&target_words), &join_words(&new_words))
+}
+
 /// Core attachment append, shared by the CLI and the MCP server.
 pub(crate) fn add_attachment(
     db: &mut Db,
@@ -722,6 +808,20 @@ fn real_main(cli: &Cli) -> Result<()> {
                 )
             })?;
             let out = run_add(&mut db, args, &env)?;
+            println!("{out}");
+            Ok(())
+        }
+        Command::Rename { kind, args } => {
+            let mut db = Db::open_rw(&env.db_path).with_context(|| {
+                format!(
+                    "cannot open UpNote database for writing at {}",
+                    env.db_path.display()
+                )
+            })?;
+            let out = match kind {
+                RenameKind::Notebook => run_rename_notebook(&mut db, args),
+                RenameKind::Note => run_rename_note(&mut db, args),
+            }?;
             println!("{out}");
             Ok(())
         }

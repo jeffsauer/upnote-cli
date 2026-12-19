@@ -10,7 +10,7 @@ Query your local [UpNote](https://getupnote.com) database from the terminal and 
 - **Rendering:** notes are rendered to your terminal. Lists, tables, and code blocks are all formatted; code blocks get syntax highlighting.
 - **Images:** supported terminals (kitty and compatible) get inline images via the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/). See [Images](#images) for details.
 
-Reading is read-only; the `create` and `add` commands also write new notebooks, notes, and attachments into your UpNote data.
+Reading is read-only; the `create`, `add` and `rename` commands also write notebooks, notes, attachments and renames into your UpNote data.
 
 ## Prerequisites
 
@@ -46,6 +46,8 @@ upnote-cli [OPTIONS] <COMMAND>
 | `create notebook <title> [in <parent>]` | Create a notebook (writes). Fails if a notebook with that name already exists. |
 | `create note <title> in <notebook>` | Create a note (writes). Reads Markdown body from stdin until EOF. |
 | `add <attachment> to <note>` | Append an attachment to a note (writes). `.md` files are appended as Markdown; other files are copied into the image cache and linked as attachments. |
+| `rename notebook <current> to <new title>` | Rename a notebook (writes). Fails if the new name collides with another notebook. |
+| `rename note <current> to <new title>` | Rename a note (writes). Keeps the note's leading heading and first line in sync. |
 
 ### Global options
 
@@ -73,6 +75,8 @@ upnote-cli --plain stats # for piping / non-tty use
 upnote-cli create notebook "Corvette Builds 2" in "Corvette Builds"
 cat body.md | upnote-cli create note "Winter tire change" in "Corvette Builds"
 upnote-cli add receipt.pdf to "Winter tire change"
+upnote-cli rename notebook "Corvette Builds 2" to "Corvette Projects"
+upnote-cli rename note "Winter tire change" to "Winter tires (done)"
 ```
 
 ## MCP server
@@ -100,6 +104,8 @@ It exposes one tool per CLI capability:
 | `create_notebook` | Create a notebook (`parent` optional) |
 | `create_note` | Create a note with a markdown body in a notebook |
 | `add_attachment` | Append a file to a note (`.md` as markdown, others as attachment) |
+| `rename_notebook` | Rename a notebook (`notebook`, `new_title`) |
+| `rename_note` | Rename a note (`note`, `new_title`) |
 
 Reads and writes hit the same local database as the CLI. As with the CLI's write commands, an already-running UpNote app only picks the changes up after it restarts.
 
@@ -116,7 +122,7 @@ In terminals that don't support the kitty protocol, or with `--plain` / `--no-im
 ## Notes
 
 - This is a personal productivity tool that operates on your local, already-downloaded data. It sends nothing anywhere and makes no network requests.
-- Read commands open the database read-only. `create` and `add` open it read-write, insert rows marked `synced = 0` (UUIDv7 ids, like the current app), and let UpNote pick the changes up and sync them. An already-running UpNote does not notice new rows — if a created notebook or note doesn't appear in the GUI, restart the app and it will sync them on startup.
+- Read commands open the database read-only. `create`, `add` and `rename` open it read-write and mark rows `synced = 0` (new rows get UUIDv7 ids, like the current app) and bump their revision, so UpNote picks the changes up and syncs them on restart. An already-running UpNote does not notice new rows — if a created notebook or note doesn't appear in the GUI, restart the app and it will sync them on startup.
 - Although extensive testing has been done, use at your own risk. The author of this program is not liable in any way for any damage done to your data.
 
 ## License

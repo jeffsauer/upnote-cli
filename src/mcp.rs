@@ -22,8 +22,8 @@ use crate::db::{Db, ListMode};
 use crate::images::{self, ImageCtx};
 use crate::render::{RenderCfg, Theme};
 use crate::{
-    add_attachment, create_note, create_notebook, run_list, run_note, run_notebook, run_notebooks,
-    run_search, run_stats, run_tag, run_tags, Env,
+    Env, add_attachment, create_note, create_notebook, rename_note, rename_notebook, run_list,
+    run_note, run_notebook, run_notebooks, run_search, run_stats, run_tag, run_tags,
 };
 
 /// Protocol version this server reports during `initialize`.
@@ -195,7 +195,8 @@ fn handle_rpc(req: &Value, db_path: &Path) -> Option<Value> {
                 "serverInfo": {"name": "upnote-cli", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": "Read and write the local UpNote database (the same data the UpNote desktop app shows). \
                     Read tools: search_notes, get_note, list_notebooks, list_notes, list_tags, tag_notes, list_all, stats. \
-                    Write tools: create_notebook, create_note, add_attachment. Write-tool changes are picked up and \
+                    Write tools: create_notebook, create_note, add_attachment, rename_notebook, \
+                    rename_note. Write-tool changes are picked up and \
                     synced by the UpNote app when it restarts."
             })
         }
@@ -296,6 +297,18 @@ fn execute_tool(name: &str, args: &Value, db_path: &Path) -> Result<String> {
             let note = req_str(args, "note")?;
             let mut db = open_rw(db_path)?;
             add_attachment(&mut db, &attachment, &note, &env)
+        }
+        "rename_notebook" => {
+            let notebook = req_str(args, "notebook")?;
+            let new_title = req_str(args, "new_title")?;
+            let mut db = open_rw(db_path)?;
+            rename_notebook(&mut db, &notebook, &new_title)
+        }
+        "rename_note" => {
+            let note = req_str(args, "note")?;
+            let new_title = req_str(args, "new_title")?;
+            let mut db = open_rw(db_path)?;
+            rename_note(&mut db, &note, &new_title)
         }
         other => bail!("unknown tool \"{other}\""),
     }
@@ -412,6 +425,30 @@ fn tool_definitions() -> Vec<Value> {
                     "note": {"type": "string", "description": "Note id or (partial) title"}
                 },
                 "required": ["attachment", "note"]
+            }
+        }),
+        json!({
+            "name": "rename_notebook",
+            "description": "Rename a notebook (by name or id). Fails if the new title collides with another notebook.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "notebook": {"type": "string", "description": "Notebook name or id to rename"},
+                    "new_title": {"type": "string"}
+                },
+                "required": ["notebook", "new_title"]
+            }
+        }),
+        json!({
+            "name": "rename_note",
+            "description": "Rename a note (by id or partial title). Keeps the note's leading heading and first line in sync with the new title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": {"type": "string", "description": "Note id or (partial) title to rename"},
+                    "new_title": {"type": "string"}
+                },
+                "required": ["note", "new_title"]
             }
         }),
     ]

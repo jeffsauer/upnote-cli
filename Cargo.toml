@@ -1,6 +1,6 @@
 [package]
 name = "upnote-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Command-line querying of a local UpNote database with markdown terminal rendering"
 license = "MIT"

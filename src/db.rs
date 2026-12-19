@@ -212,6 +212,31 @@ impl Db {
         Ok(())
     }
 
+    /// Rename a notebook: replace its title, mark it unsynced and bump the
+    /// revision so the app pushes the change on restart.
+    pub fn rename_notebook(&mut self, id: &str, new_title: &str) -> Result<()> {
+        let now = crate::write::now_ms();
+        self.conn.execute(
+            "UPDATE notebooks SET title = ?2, updatedAt = ?3, synced = 0, syncedAt = NULL, \
+             revision = COALESCE(revision, 0) + 1 WHERE id = ?1",
+            params![id, new_title, now],
+        )?;
+        Ok(())
+    }
+
+    /// Rename a note: replace the title column plus html/text (already
+    /// adjusted by the caller), mark unsynced and bump the revision.
+    pub fn rename_note(&mut self, id: &str, new_title: &str, html: &str, text: &str) -> Result<()> {
+        let now = crate::write::now_ms();
+        self.conn.execute(
+            "UPDATE notes SET title = ?2, html = ?3, text = ?4, \
+             updatedAt = ?5, synced = 0, syncedAt = NULL, \
+             revision = COALESCE(revision, 0) + 1 WHERE id = ?1",
+            params![id, new_title, html, text, now],
+        )?;
+        Ok(())
+    }
+
     pub fn note_content(&self, id: &str) -> Result<Option<NoteContent>> {
         let row = self.conn.query_row(
             "SELECT COALESCE(title,''), COALESCE(html,''), COALESCE(text,''), \
