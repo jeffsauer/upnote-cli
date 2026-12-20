@@ -306,12 +306,21 @@ pub(crate) fn run_search(
         && std::io::stdout().is_terminal();
     let mut out = format!("{}\n", render::count_line(notes.len(), total, &label, &env.cfg));
     if interactive {
-        out.push_str(&render::list_notes_numbered(&notes, &cat, &env.cfg));
-        out.push('\n');
-        if let Some(idx) = prompt_index(notes.len(), env) {
-            out.push('\n');
-            out.push_str(&render_full_note(db, &notes[idx], env));
-        }
+        // Print the hits before prompting: the caller only prints the returned
+        // string after `run_search` returns, so buffering the list here would
+        // leave the user facing the prompt with no numbers to choose from.
+        use std::io::Write;
+        println!("{out}");
+        print!(
+            "{}",
+            render::list_notes_numbered(&notes, &cat, &env.cfg)
+        );
+        println!();
+        let _ = std::io::stdout().flush();
+        return Ok(match prompt_index(notes.len(), env) {
+            Some(idx) => format!("\n{}", render_full_note(db, &notes[idx], env)),
+            None => String::new(),
+        });
     } else {
         out.push_str(&render::list_notes(&notes, &cat, &env.cfg));
     }
