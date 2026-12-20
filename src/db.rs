@@ -300,10 +300,7 @@ impl Db {
         out
     }
 
-    pub fn find_note(&self, query: &str) -> Result<Note> {
-        if let Some(n) = self.get_note(query)? {
-            return Ok(n);
-        }
+    pub fn find_notes(&self, query: &str) -> Result<Vec<Note>> {
         let pattern = format!("%{query}%");
         let sql = format!(
             "SELECT {NOTE_COLS} FROM notes WHERE deleted = 0 \
@@ -311,16 +308,23 @@ impl Db {
              ORDER BY updatedAt DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<Note> = stmt
+        let mut rows: Vec<Note> = stmt
             .query_map(params![query, pattern], map_note)?
             .collect::<Result<_, _>>()?;
+        for n in &mut rows {
+            n.notebook_ids = self.notebook_ids_for(&n.id);
+        }
+        Ok(rows)
+    }
+
+    pub fn find_note(&self, query: &str) -> Result<Note> {
+        if let Some(n) = self.get_note(query)? {
+            return Ok(n);
+        }
+        let rows = self.find_notes(query)?;
         match rows.len() {
             0 => Err(anyhow!("no note found matching \"{query}\"")),
-            1 => {
-                let mut n = rows.into_iter().next().unwrap();
-                n.notebook_ids = self.notebook_ids_for(&n.id);
-                Ok(n)
-            }
+            1 => Ok(rows.into_iter().next().unwrap()),
             n => Err(anyhow!(
                 "\"{query}\" matches {} notes:\n{}",
                 n,
@@ -424,7 +428,7 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    pub fn find_notebook(&self, query: &str) -> Result<Notebook> {
+    pub fn find_notebooks(&self, query: &str) -> Result<Vec<Notebook>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, COALESCE(title,''), parent, locked, updatedAt FROM notebooks \
              WHERE deleted = 0 AND (id = ?1 OR title = ?1 COLLATE NOCASE OR title LIKE ?2 COLLATE NOCASE) \
@@ -440,6 +444,11 @@ impl Db {
                 })
             })?
             .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_notebook(&self, query: &str) -> Result<Notebook> {
+        let rows = self.find_notebooks(query)?;
         match rows.len() {
             0 => Err(anyhow!("no notebook found matching \"{query}\"")),
             1 => Ok(rows.into_iter().next().unwrap()),

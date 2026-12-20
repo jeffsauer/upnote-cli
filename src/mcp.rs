@@ -240,7 +240,7 @@ fn execute_tool(name: &str, args: &Value, db_path: &Path) -> Result<String> {
         "get_note" => {
             let note = req_str(args, "note")?;
             let db = open_ro(db_path)?;
-            run_note(&db, &note, &env)
+            run_note(&db, &note, &env, false)
         }
         "list_notebooks" => {
             let db = open_ro(db_path)?;
@@ -250,7 +250,7 @@ fn execute_tool(name: &str, args: &Value, db_path: &Path) -> Result<String> {
             let notebook = req_str(args, "notebook")?;
             let recursive = opt_bool(args, "recursive")?;
             let db = open_ro(db_path)?;
-            run_notebook(&db, &notebook, recursive, &env, opt_limit(args))
+            run_notebook(&db, &notebook, recursive, &env, opt_limit(args), false)
         }
         "list_tags" => {
             let db = open_ro(db_path)?;

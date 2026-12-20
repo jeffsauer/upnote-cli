@@ -354,7 +354,39 @@ fn prompt_index(count: usize, env: &Env) -> Option<usize> {
     }
 }
 
-pub(crate) fn run_note(db: &Db, target: &str, env: &Env) -> Result<String> {
+fn is_interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+pub(crate) fn run_note(db: &Db, target: &str, env: &Env, interactive: bool) -> Result<String> {
+    let matches = db.find_notes(target)?;
+    if matches.len() > 1 && interactive && is_interactive() {
+        // Print the candidates before prompting (see run_search).
+        use std::io::Write;
+        println!(
+            "{}",
+            render::count_line(
+                matches.len(),
+                matches.len() as i64,
+                &format!("notes matching \"{target}\""),
+                &env.cfg
+            )
+        );
+        print!(
+            "{}",
+            render::list_notes_numbered(&matches, &db.catalog().unwrap_or_default(), &env.cfg)
+        );
+        println!();
+        let _ = std::io::stdout().flush();
+        return Ok(match prompt_index(matches.len(), env) {
+            Some(idx) => {
+                let note = matches.into_iter().nth(idx).unwrap();
+                format!("\n{}", render_full_note(db, &note, env))
+            }
+            None => String::new(),
+        });
+    }
+    // 0, 1, or >1 non-interactively: preserve find_note's behaviour/errors.
     let note = db.find_note(target)?;
     Ok(render_full_note(db, &note, env))
 }
@@ -387,8 +419,39 @@ pub(crate) fn run_notebook(
     recursive: bool,
     env: &Env,
     limit: usize,
+    interactive: bool,
 ) -> Result<String> {
-    let nb = db.find_notebook(target)?;
+    let candidates = db.find_notebooks(target)?;
+    let nb = if candidates.len() > 1 && interactive && is_interactive() {
+        // Print the candidates before prompting (see run_search).
+        use std::io::Write;
+        println!(
+            "{}",
+            render::count_line(
+                candidates.len(),
+                candidates.len() as i64,
+                &format!("notebooks matching \"{target}\""),
+                &env.cfg
+            )
+        );
+        print!(
+            "{}",
+            render::list_notebooks_numbered(
+                &candidates,
+                &db.catalog().unwrap_or_default(),
+                &env.cfg
+            )
+        );
+        println!();
+        let _ = std::io::stdout().flush();
+        match prompt_index(candidates.len(), env) {
+            Some(idx) => candidates.into_iter().nth(idx).unwrap(),
+            None => return Ok(String::new()),
+        }
+    } else {
+        // 0, 1, or >1 non-interactively: preserve find_notebook's behaviour/errors.
+        db.find_notebook(target)?
+    };
     let ids = if recursive {
         db.notebook_descendants(&nb.id)?
     } else {
@@ -844,10 +907,10 @@ fn real_main(cli: &Cli) -> Result<()> {
                 .with_context(|| format!("cannot open UpNote database at {}", env.db_path.display()))?;
             let out = match command {
                 Command::Search { query } => run_search(&db, query, &env, cli.limit, true)?,
-                Command::Note { target } => run_note(&db, target, &env)?,
+                Command::Note { target } => run_note(&db, target, &env, true)?,
                 Command::Notebooks => run_notebooks(&db, &env)?,
                 Command::Notebook { target, recursive } => {
-                    run_notebook(&db, target, *recursive, &env, cli.limit)?
+                    run_notebook(&db, target, *recursive, &env, cli.limit, true)?
                 }
                 Command::Tags => run_tags(&db, &env)?,
                 Command::Tag { target } => run_tag(&db, target, &env, cli.limit)?,

@@ -257,6 +257,33 @@ pub fn list_notes_numbered(notes: &[Note], cat: &Catalog, cfg: &RenderCfg) -> St
         .collect()
 }
 
+pub fn list_notebooks_numbered(
+    notebooks: &[Notebook],
+    cat: &Catalog,
+    cfg: &RenderCfg,
+) -> String {
+    let w = notebooks.len().to_string().len();
+    notebooks
+        .iter()
+        .enumerate()
+        .map(|(i, nb)| {
+            let mut out = String::new();
+            out.push_str(&c(cfg, "2", &format!("{:>w$}. ", i + 1, w = w)));
+            out.push_str(&c(cfg, "1", &nb.title));
+            out.push_str(&c(cfg, "2", &format!(" · {}", nb.id)));
+            if let Some(parent) = &nb.parent {
+                let label = cat.notebook_title(parent).unwrap_or(parent);
+                out.push_str(&c(cfg, "2", &format!(" · in {label}")));
+            }
+            if nb.locked {
+                out.push_str(&c(cfg, "33", " [locked]"));
+            }
+            out.push('\n');
+            out
+        })
+        .collect()
+}
+
 pub fn count_line(shown: usize, total: i64, label: &str, cfg: &RenderCfg) -> String {
     if shown as i64 == total {
         c(cfg, "2", &format!("{total} {label}"))
