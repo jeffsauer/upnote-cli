@@ -767,6 +767,11 @@ fn run_add(db: &mut Db, args: &[String], env: &Env) -> Result<String> {
 }
 
 fn main() {
+    // With no arguments, behave exactly as `--help` (print help, exit 0).
+    if std::env::args_os().len() <= 1 {
+        let _ = Cli::parse_from(["upnote-cli", "--help"]);
+        return;
+    }
     let cli = Cli::parse();
     if let Err(e) = real_main(&cli) {
         eprintln!("upnote-cli: {e:#}");
